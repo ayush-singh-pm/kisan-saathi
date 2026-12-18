@@ -22,9 +22,12 @@ from google.genai import types
 # Settings
 # ---------------------------------------------------------------------------
 
-DEFAULT_MODEL = "gemini-3.5-flash"
-DEFAULT_FALLBACK_MODEL = "gemini-3.5-flash-lite"
-RETRY_WAITS = [2, 5]
+# Lighter model first: answers here are short and grounded in data we provide, so speed matters more than depth.
+DEFAULT_MODEL = "gemini-3.5-flash-lite"
+DEFAULT_FALLBACK_MODEL = "gemini-3.5-flash"
+RETRY_WAITS = [2]
+AI_CALL_TIMEOUT_MS = 20000   # one AI call may take at most 20 seconds
+AI_TOTAL_DEADLINE_S = 40     # give up (with a friendly message) after 40 seconds in total
 
 # Kisan Call Centre: official toll-free number (mkisan.gov.in), 6 AM - 10 PM, all days.
 KCC_NUMBER = "1800-180-1551"
@@ -73,12 +76,12 @@ def get_setting(name, default=None):
 
 @st.cache_resource
 def get_client(api_key):
-    return genai.Client(api_key=api_key)
+    return genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=AI_CALL_TIMEOUT_MS))
 
 
 def is_busy_error(error):
     text = str(error)
-    return any(code in text for code in ["503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED", "500", "INTERNAL", "overloaded"])
+    return any(code in text.lower() for code in ["503", "unavailable", "429", "resource_exhausted", "500", "internal", "overloaded", "timeout", "timed out", "deadline"])
 
 
 def is_model_missing_error(error):
@@ -86,35 +89,29 @@ def is_model_missing_error(error):
     return "404" in text or "NOT_FOUND" in text
 
 
-def make_config(temperature, fast=True):
-    """Fast mode turns off the model's extra 'thinking' step, which makes simple answers much quicker."""
-    kwargs = dict(temperature=temperature, response_mime_type="application/json")
-    if fast:
-        kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
-    return types.GenerateContentConfig(**kwargs)
-
-
 def ask_gemini(contents, temperature=0.2):
+    """Ask Gemini for a JSON answer. Retries busy/slow calls, switches to the backup model, never waits forever."""
     client = get_client(get_setting("GEMINI_API_KEY"))
     models = [get_setting("GEMINI_MODEL", DEFAULT_MODEL), get_setting("GEMINI_FALLBACK_MODEL", DEFAULT_FALLBACK_MODEL)]
     models = list(dict.fromkeys(m for m in models if m))
+    deadline = time.time() + AI_TOTAL_DEADLINE_S
     last_error = None
     for model in models:
         for attempt in range(len(RETRY_WAITS) + 1):
+            if time.time() > deadline:
+                raise TimeoutError(f"AI took longer than {AI_TOTAL_DEADLINE_S}s (timeout). Last error: {last_error}")
             try:
                 response = client.models.generate_content(
                     model=model,
                     contents=contents,
-                    config=make_config(temperature, fast=st.session_state.get("fast_mode_ok", True)),
+                    config=types.GenerateContentConfig(temperature=temperature, response_mime_type="application/json"),
                 )
+                st.session_state.last_model = model
                 return json.loads(response.text)
             except Exception as e:
                 last_error = e
                 if is_model_missing_error(e):
                     break
-                if st.session_state.get("fast_mode_ok", True) and ("thinking" in str(e).lower() or "INVALID_ARGUMENT" in str(e)):
-                    st.session_state.fast_mode_ok = False  # this model doesn't accept the speed setting: retry without it
-                    continue
                 if not is_busy_error(e):
                     raise
                 if attempt < len(RETRY_WAITS):
@@ -354,6 +351,7 @@ def answer_question(text=None, audio_bytes=None, status=None):
         "weather": f"OK ({weather_source}, {len(weather)} days)" if weather else f"NOT AVAILABLE: {weather_error}",
         "mandi_prices": f"OK ({len(prices)} records)" if prices else f"NOT AVAILABLE: {price_error}",
         "time": f"data {t1 - t0:.1f}s + AI {t2 - t1:.1f}s = {t2 - t0:.1f}s total",
+        "model": st.session_state.get("last_model", "?"),
     }
     result["asked_at"] = dt.datetime.now(dt.timezone(dt.timedelta(hours=5, minutes=30))).strftime("%d %b %Y, %I:%M %p")
     return result
