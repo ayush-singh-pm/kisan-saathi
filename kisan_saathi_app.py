@@ -10,6 +10,7 @@ import json
 import os
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import requests
 import streamlit as st
@@ -85,6 +86,14 @@ def is_model_missing_error(error):
     return "404" in text or "NOT_FOUND" in text
 
 
+def make_config(temperature, fast=True):
+    """Fast mode turns off the model's extra 'thinking' step, which makes simple answers much quicker."""
+    kwargs = dict(temperature=temperature, response_mime_type="application/json")
+    if fast:
+        kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
+    return types.GenerateContentConfig(**kwargs)
+
+
 def ask_gemini(contents, temperature=0.2):
     client = get_client(get_setting("GEMINI_API_KEY"))
     models = [get_setting("GEMINI_MODEL", DEFAULT_MODEL), get_setting("GEMINI_FALLBACK_MODEL", DEFAULT_FALLBACK_MODEL)]
@@ -96,13 +105,16 @@ def ask_gemini(contents, temperature=0.2):
                 response = client.models.generate_content(
                     model=model,
                     contents=contents,
-                    config=types.GenerateContentConfig(temperature=temperature, response_mime_type="application/json"),
+                    config=make_config(temperature, fast=st.session_state.get("fast_mode_ok", True)),
                 )
                 return json.loads(response.text)
             except Exception as e:
                 last_error = e
                 if is_model_missing_error(e):
                     break
+                if st.session_state.get("fast_mode_ok", True) and ("thinking" in str(e).lower() or "INVALID_ARGUMENT" in str(e)):
+                    st.session_state.fast_mode_ok = False  # this model doesn't accept the speed setting: retry without it
+                    continue
                 if not is_busy_error(e):
                     raise
                 if attempt < len(RETRY_WAITS):
@@ -114,36 +126,83 @@ def ask_gemini(contents, temperature=0.2):
 # Real data: weather (Open-Meteo) and mandi prices (data.gov.in / Agmarknet)
 # ---------------------------------------------------------------------------
 
+HTTP_HEADERS = {"User-Agent": "KisanSaathi/1.0 (AI PM portfolio project; github.com/ayush-singh-pm/kisan-saathi)"}
+
+
 @st.cache_data(ttl=1800, show_spinner=False)
+def _open_meteo(lat, lon):
+    """Main weather source. Raises on failure, so failures are NOT cached."""
+    r = requests.get(
+        "https://api.open-meteo.com/v1/forecast",
+        params={
+            "latitude": lat,
+            "longitude": lon,
+            "daily": "temperature_2m_max,temperature_2m_min,precipitation_sum,precipitation_probability_max,wind_speed_10m_max",
+            "timezone": "Asia/Kolkata",
+            "forecast_days": 5,
+        },
+        headers=HTTP_HEADERS,
+        timeout=6,
+    )
+    r.raise_for_status()
+    d = r.json()["daily"]
+    return [
+        {
+            "date": date,
+            "max_temp_c": d["temperature_2m_max"][i],
+            "min_temp_c": d["temperature_2m_min"][i],
+            "rain_mm": d["precipitation_sum"][i],
+            "rain_chance_percent": d["precipitation_probability_max"][i],
+            "max_wind_kmh": d["wind_speed_10m_max"][i],
+        }
+        for i, date in enumerate(d["time"])
+    ]
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def _met_norway(lat, lon):
+    """Backup weather source (MET Norway). Hourly data turned into daily summaries. Raises on failure."""
+    r = requests.get(
+        "https://api.met.no/weatherapi/locationforecast/2.0/compact",
+        params={"lat": round(lat, 4), "lon": round(lon, 4)},
+        headers=HTTP_HEADERS,
+        timeout=6,
+    )
+    r.raise_for_status()
+    ist = dt.timezone(dt.timedelta(hours=5, minutes=30))
+    days = {}
+    for point in r.json()["properties"]["timeseries"]:
+        t = dt.datetime.fromisoformat(point["time"].replace("Z", "+00:00")).astimezone(ist)
+        date = t.date().isoformat()
+        details = point["data"]["instant"]["details"]
+        rain = point["data"].get("next_1_hours", {}).get("details", {}).get("precipitation_amount", 0.0)
+        day = days.setdefault(date, {"temps": [], "rain": 0.0, "wind": []})
+        day["temps"].append(details.get("air_temperature"))
+        day["wind"].append(details.get("wind_speed", 0) * 3.6)  # m/s -> km/h
+        day["rain"] += rain or 0.0
+    result = []
+    for date in sorted(days)[:5]:
+        temps = [x for x in days[date]["temps"] if x is not None]
+        result.append({
+            "date": date,
+            "max_temp_c": round(max(temps), 1),
+            "min_temp_c": round(min(temps), 1),
+            "rain_mm": round(days[date]["rain"], 1),
+            "rain_chance_percent": None,  # not provided by this source
+            "max_wind_kmh": round(max(days[date]["wind"]), 1),
+        })
+    return result
+
+
 def get_weather(lat, lon):
-    """5-day daily forecast. Returns (list_of_days, error_message)."""
-    try:
-        r = requests.get(
-            "https://api.open-meteo.com/v1/forecast",
-            params={
-                "latitude": lat,
-                "longitude": lon,
-                "daily": "temperature_2m_max,temperature_2m_min,precipitation_sum,precipitation_probability_max,wind_speed_10m_max",
-                "timezone": "Asia/Kolkata",
-                "forecast_days": 5,
-            },
-            timeout=15,
-        )
-        r.raise_for_status()
-        d = r.json()["daily"]
-        days = []
-        for i, date in enumerate(d["time"]):
-            days.append({
-                "date": date,
-                "max_temp_c": d["temperature_2m_max"][i],
-                "min_temp_c": d["temperature_2m_min"][i],
-                "rain_mm": d["precipitation_sum"][i],
-                "rain_chance_percent": d["precipitation_probability_max"][i],
-                "max_wind_kmh": d["wind_speed_10m_max"][i],
-            })
-        return days, None
-    except Exception as e:
-        return None, f"weather unavailable: {e}"
+    """5-day daily forecast. Tries Open-Meteo, then MET Norway. Returns (days, source_name, error_message)."""
+    errors = []
+    for name, fetch in [("Open-Meteo", _open_meteo), ("MET Norway", _met_norway)]:
+        try:
+            return fetch(lat, lon), name, None
+        except Exception as e:
+            errors.append(f"{name}: {e}")
+    return None, None, " | ".join(errors)
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
@@ -167,7 +226,7 @@ def get_mandi_prices(district_names):
                         state_key: "Uttar Pradesh",
                         district_key: name,
                     },
-                    timeout=20,
+                    timeout=8,
                 )
                 r.raise_for_status()
                 records = r.json().get("records", [])
@@ -206,7 +265,7 @@ Today's date: {today}. Farmer's district: {district_hi}. Farmer's crops: {", ".j
 {"The farmer's question is in the attached audio, probably in Hindi. First transcribe it exactly in Devanagari." if has_audio else "The farmer's question is given below as text."}
 
 REAL DATA YOU MAY USE (this is the ONLY source of numbers):
-Weather forecast for the district, next 5 days (Open-Meteo):
+Weather forecast for the district, next 5 days (rain_chance_percent may be null if the source doesn't provide it):
 {weather_block}
 
 Today's mandi prices in the district, in rupees per quintal (Agmarknet via data.gov.in):
@@ -262,11 +321,21 @@ def check_grounding(answer_text, weather, prices):
     return unknown
 
 
-def answer_question(text=None, audio_bytes=None):
+def answer_question(text=None, audio_bytes=None, status=None):
     s = st.session_state
     name_en, lat, lon, mandi_names = DISTRICTS[s.district]
-    weather, weather_error = get_weather(lat, lon)
-    prices, price_error = get_mandi_prices(tuple(mandi_names))
+
+    t0 = time.time()
+    if status:
+        status.update(label="🌦️ मौसम और मंडी भाव देख रहे हैं...")
+    with ThreadPoolExecutor(max_workers=2) as pool:  # both data sources are fetched at the same time
+        weather_job = pool.submit(get_weather, lat, lon)
+        price_job = pool.submit(get_mandi_prices, tuple(mandi_names))
+        weather, weather_source, weather_error = weather_job.result()
+        prices, price_error = price_job.result()
+    t1 = time.time()
+    if status:
+        status.update(label="✍️ जवाब लिख रहे हैं...")
 
     prompt = build_prompt(s.district, s.crops, weather, weather_error, prices, price_error, audio_bytes is not None)
     contents = [prompt]
@@ -276,9 +345,16 @@ def answer_question(text=None, audio_bytes=None):
         contents.append(f"Farmer's question: {text}")
 
     result = ask_gemini(contents)
+    t2 = time.time()
     result["unknown_numbers"] = check_grounding(result.get("answer_hindi", "") + " " + result.get("action", ""), weather, prices)
     result["weather"] = weather
+    result["weather_source"] = weather_source
     result["price_available"] = prices is not None
+    result["data_status"] = {
+        "weather": f"OK ({weather_source}, {len(weather)} days)" if weather else f"NOT AVAILABLE: {weather_error}",
+        "mandi_prices": f"OK ({len(prices)} records)" if prices else f"NOT AVAILABLE: {price_error}",
+        "time": f"data {t1 - t0:.1f}s + AI {t2 - t1:.1f}s = {t2 - t0:.1f}s total",
+    }
     result["asked_at"] = dt.datetime.now(dt.timezone(dt.timedelta(hours=5, minutes=30))).strftime("%d %b %Y, %I:%M %p")
     return result
 
@@ -326,7 +402,7 @@ def show_error(error):
 def footer():
     st.divider()
     st.caption(
-        "मौसम डेटा: Open-Meteo (CC BY 4.0) · मंडी भाव: Agmarknet / data.gov.in · "
+        "मौसम डेटा: Open-Meteo (CC BY 4.0) / MET Norway · मंडी भाव: Agmarknet / data.gov.in · "
         "यह ऐप आपकी आवाज़ सेव नहीं करता। जवाब AI से बनाए जाते हैं, ज़रूरी फ़ैसलों से पहले विशेषज्ञ से पुष्टि करें।"
     )
 
@@ -353,13 +429,17 @@ def setup_screen():
 
 
 def run_question(text=None, audio_bytes=None):
-    with st.spinner("जवाब तैयार हो रहा है..."):
+    with st.status("जवाब तैयार हो रहा है...", expanded=False) as status:
         try:
-            st.session_state.result = answer_question(text=text, audio_bytes=audio_bytes)
+            st.session_state.result = answer_question(text=text, audio_bytes=audio_bytes, status=status)
+            status.update(label="✅ जवाब तैयार है", state="complete")
             ok = True
         except Exception as e:
-            show_error(e)
+            status.update(label="जवाब नहीं मिल पाया", state="error")
             ok = False
+            error = e
+    if not ok:
+        show_error(error)
     if ok:
         st.session_state.stage = "answer"
         st.rerun()
@@ -428,12 +508,17 @@ def answer_screen():
             for day in weather:
                 st.write(
                     f"{day['date']}: {day['min_temp_c']}°–{day['max_temp_c']}°C · "
-                    f"बारिश की संभावना {day['rain_chance_percent']}% · {day['rain_mm']} mm"
+                    + (f"बारिश की संभावना {day['rain_chance_percent']}% · " if day.get("rain_chance_percent") is not None else "")
+                    + f"{day['rain_mm']} mm"
                 )
 
-    sources = {"weather": "Open-Meteo मौसम पूर्वानुमान", "mandi_prices": "Agmarknet मंडी भाव (data.gov.in)"}
+    sources = {"weather": f"{r.get('weather_source') or 'Open-Meteo'} मौसम पूर्वानुमान", "mandi_prices": "Agmarknet मंडी भाव (data.gov.in)"}
     used = [sources[x] for x in r.get("sources_used", []) if x in sources]
     st.caption(f"स्रोत: {', '.join(used) if used else 'सामान्य जानकारी'} · {r.get('asked_at', '')}")
+
+    with st.expander("🔧 डेटा स्थिति (Data status)"):
+        for name, status in r.get("data_status", {}).items():
+            st.write(f"**{name}:** {status}")
 
     st.write("")
     col1, col2 = st.columns(2)
