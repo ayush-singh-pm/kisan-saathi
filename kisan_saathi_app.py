@@ -362,26 +362,46 @@ def answer_question(text=None, audio_bytes=None, status=None):
 # ---------------------------------------------------------------------------
 
 def speak_button(text):
-    """'Listen' button that reads the answer aloud with the phone's own Hindi voice."""
+    """
+    One button that reads the answer aloud with the phone's own Hindi voice.
+    Tap once to listen; tap again to stop. Any old answer stops playing when a new screen loads.
+    """
     safe_text = json.dumps(text, ensure_ascii=False)
     components.html(
         f"""
         <button id="speak" style="width:100%;padding:14px;font-size:20px;font-weight:bold;border-radius:30px;
-                border:2px solid #333;background:#fff;cursor:pointer">▶ सुनें (Listen)</button>
-        <p id="msg" style="font-family:sans-serif;font-size:13px;color:#888;text-align:center"></p>
+                border:2px solid #333;background:#fff;color:#333;cursor:pointer">▶ सुनें (Listen)</button>
+        <p id="msg" style="font-family:sans-serif;font-size:13px;color:#888;text-align:center;margin:6px 0 0"></p>
         <script>
         const text = {safe_text};
-        document.getElementById("speak").onclick = () => {{
-            const synth = window.speechSynthesis;
-            if (!synth) {{ document.getElementById("msg").innerText = "इस फ़ोन पर आवाज़ उपलब्ध नहीं है।"; return; }}
-            synth.cancel();
+        const btn = document.getElementById("speak");
+        const msg = document.getElementById("msg");
+        const synth = window.speechSynthesis;
+        const LISTEN = "▶ सुनें (Listen)";
+        const STOP = "⏹ रोकें (Stop)";
+
+        function showListen() {{ btn.innerText = LISTEN; btn.style.background = "#fff"; btn.style.color = "#333"; }}
+        function showStop()   {{ btn.innerText = STOP;   btn.style.background = "#333"; btn.style.color = "#fff"; }}
+
+        if (synth) {{ synth.cancel(); }}   // stop any answer that was still playing from before
+
+        btn.onclick = () => {{
+            if (!synth) {{ msg.innerText = "इस फ़ोन पर आवाज़ उपलब्ध नहीं है।"; return; }}
+            if (synth.speaking) {{ synth.cancel(); showListen(); return; }}   // second tap = stop
             const u = new SpeechSynthesisUtterance(text);
             u.lang = "hi-IN";
             u.rate = 0.9;
             const hindi = synth.getVoices().find(v => v.lang && v.lang.toLowerCase().startsWith("hi"));
             if (hindi) u.voice = hindi;
+            u.onend = showListen;
+            u.onerror = showListen;
+            showStop();
             synth.speak(u);
         }};
+
+        // stop talking if the page is closed or the farmer goes to another screen
+        window.addEventListener("pagehide", () => synth && synth.cancel());
+        window.addEventListener("beforeunload", () => synth && synth.cancel());
         </script>
         """,
         height=95,
